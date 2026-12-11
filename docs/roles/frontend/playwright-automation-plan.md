@@ -128,6 +128,65 @@ Playwright 官方建议测试用户真正能看到和交互到的东西，所以
 如果每个测试都依赖上一个测试留下的 session 或数据，失败会像多米诺骨牌一样扩散。  
 更稳的做法是让每条测试都能独立启动、独立失败、独立定位。
 
+#### 连接已有 Chromium 时，先验证会话边界
+
+当 smoke 通过 `connectOverCDP()` 接入一个已经运行的 Chromium，新的客户端仍可能打开同一个默认 context。用默认 context 跑一条需要从未登录状态开始的 smoke，可能因为读取了已有 Cookie 而误通过。需要干净会话时，为该用例显式创建并关闭独立的 context。
+
+可以在一次性测试浏览器里用合成标记做一次对照。示例只访问经 Playwright 拦截的 `qa-fixture.invalid`，不需要真实帐号。将浏览器级 CDP 地址通过环境变量 `CDP_URL` 注入，运行下面的 `cdp-context-check.mjs`。本地 Chromium 的调试地址和托管 Chromium 的 WebSocket 地址都可以作为输入。后者可参考 [Cloudbrowser 的 CDP 连接文档](https://cloudbrowser.tv/docs/connections)；带认证的地址应保存在测试密钥配置中。
+
+```javascript
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+
+const endpoint = process.env.CDP_URL;
+if (!endpoint) throw new Error('Set CDP_URL to a disposable Chromium browser');
+
+const url = 'https://qa-fixture.invalid/';
+async function openFixture(context) {
+  const page = await context.newPage();
+  await page.route(url, route => route.fulfill({
+    contentType: 'text/html',
+    body: '<title>QA fixture</title>',
+  }));
+  await page.goto(url);
+  return page;
+}
+
+const first = await chromium.connectOverCDP(endpoint);
+try {
+  const firstDefault = first.contexts()[0];
+  await firstDefault.addCookies([{ name: 'qa_marker', value: 'seed', url }]);
+  const source = await openFixture(firstDefault);
+  await source.evaluate(() => localStorage.setItem('qa_marker', 'seed'));
+
+  const second = await chromium.connectOverCDP(endpoint);
+  try {
+    const existing = second.contexts()[0];
+    const reused = await openFixture(existing);
+    assert.equal(await reused.evaluate(() => localStorage.getItem('qa_marker')), 'seed');
+    assert.ok((await existing.cookies(url)).some(cookie => cookie.name === 'qa_marker'));
+
+    const isolated = await second.newContext();
+    try {
+      const clean = await openFixture(isolated);
+      assert.equal(await clean.evaluate(() => localStorage.getItem('qa_marker')), null);
+      assert.ok(!(await isolated.cookies(url)).some(cookie => cookie.name === 'qa_marker'));
+      await clean.evaluate(() => localStorage.setItem('qa_marker', 'other'));
+      assert.equal(await source.evaluate(() => localStorage.getItem('qa_marker')), 'seed');
+    } finally {
+      await isolated.close();
+    }
+  } finally {
+    await second.close();
+  }
+} finally {
+  await first.close();
+}
+console.log('Shared default profile and isolated context verified');
+```
+
+通过时，重新连接后的默认 context 仍能读到合成 Cookie 和 localStorage。新 context 起初读不到这两个标记，在其中写入不同值也不会改变默认 context。这个结果可以和首条 smoke 一起记录，用来证明测试确实从预期的会话状态开始。验证完后，销毁一次性浏览器并撤销为它创建的连接凭据。
+
 ### 3. 用 trace viewer，而不只是截图
 
 截图能证明“最后看起来像对的”，但 trace 更能证明“过程是真的走通的”。  
